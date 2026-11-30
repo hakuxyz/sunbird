@@ -1,6 +1,20 @@
 const { gateway } = phoenix;
 
 const settings = phoenix.settings.define({
+  enableStreamQualityBypass: {
+    type: "switch",
+    title: "Unlock Nitro stream quality",
+    description: "Allow streaming in 1080p, 1440p, Source, and 60 FPS without Nitro",
+    default: true,
+    onChange: (enabled) => syncStream(enabled),
+  },
+  enableAppearanceBypass: {
+    type: "switch",
+    title: "Unlock Nitro themes and app icons",
+    description: "Allow Nitro color themes and app icons in Settings, Appearance, on this device",
+    default: true,
+    onChange: (enabled) => syncPerks(enabled),
+  },
   emojiSize: {
     type: "select",
     title: "Emoji size",
@@ -22,7 +36,7 @@ const settings = phoenix.settings.define({
   hyperLinkText: {
     type: "text",
     title: "Link text",
-    description: "{{NAME}} is replaced with the emoji's name",
+    description: "{{NAME}} is replaced with the emoji or sticker name",
     default: "{{NAME}}",
   },
   stickerSize: {
@@ -203,6 +217,7 @@ const applyUser = (user: { id?: string; premium_type?: number } | null | undefin
   // Desktop switches accounts without reloading plugins.
   if (currentUserId !== null && currentUserId !== user.id) {
     for (const map of [emojis, byName, stickers, channelGuild, picked] as Map<string, unknown>[]) map.clear();
+    if (baseUser?.id !== user.id) baseUser = null;
     loadedGuilds = -1;
     settleBy = Date.now() + SETTLE_MS;
     reload();
@@ -237,13 +252,6 @@ const readTier = () =>
       fetchMeFallback();
     });
 readTier();
-// READY skips the event registry on mobile, so this only fires on Desktop.
-if (gateway.ready) {
-  phoenix.on(gateway.ready, (ready) => applyUser(ready.user));
-}
-if (gateway.userUpdate) {
-  phoenix.on(gateway.userUpdate, (user) => applyUser(user));
-}
 // A first login fills the cache by now.
 // ponytail: a tier bought or lost mid-session shows on the next sync.
 if (gateway.readySupplemental) {
@@ -369,6 +377,224 @@ const rewriteRequest = (req: Phoenix.InterceptedRequest): Phoenix.RequestHookRes
 
 phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/messages" }, rewriteRequest);
 phoenix.discord.onRequest({ method: "PATCH", pathPrefix: "/channels/", pathIncludes: "/messages/" }, rewriteRequest);
+
+// --- Nitro stream quality, color themes, and app icons ---
+//
+// Themes (perk 17) and app icons (perk 27) only check `user.perks.active_perks_bitmask`, so granting
+// them leaves `premium_type` (profile perks, emoji and sticker checks) alone. Stream tiers also need
+// a Nitro tier, which `unlockStreamQuality` fakes natively. Discord strips `client_theme_settings`
+// (field 3 of `appearance`, field 13) from the settings proto of accounts without Nitro, so the
+// picked theme is kept in storage and put back into responses and READY.
+
+const APPEARANCE_PERKS = [17, 27];
+const APPEARANCE_FIELD = 13;
+const CLIENT_THEME_FIELD = 3;
+// Desktop switches accounts without reloading plugins, so each account keeps its own theme.
+const themeKey = (userId: string | null | undefined) => `clientThemeSettings:${userId ?? ""}`;
+
+type Perks = { active_perks_bitmask?: unknown; config_by_perk?: Record<string, unknown> | null };
+type UserWithPerks = Phoenix.CurrentUser & { perks?: Perks };
+
+let baseUser: UserWithPerks | null = null;
+let releaseStream: Phoenix.Remover | undefined;
+
+const syncStream = (enabled: boolean) => {
+  if (enabled) releaseStream ??= phoenix.ui.unlockStreamQuality?.();
+  else {
+    releaseStream?.();
+    releaseStream = undefined;
+  }
+};
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+
+// The first word holds perks 0 to 63 as a JSON number, which `|` would truncate to 32 bits.
+const grantPerks = (user: UserWithPerks | null | undefined): boolean => {
+  const perks = user?.perks;
+  const words = perks?.active_perks_bitmask;
+  if (!perks || !Array.isArray(words)) return false;
+  let changed = false;
+  for (const perk of APPEARANCE_PERKS) {
+    const word = words[0] ?? 0;
+    const bit = 2 ** perk;
+    if (typeof word === "number" && Math.floor(word / bit) % 2 === 0 && Number.isSafeInteger(word + bit)) {
+      words[0] = word + bit;
+      changed = true;
+    }
+    // Promotional grants can cap a perk to specific presets or icons.
+    if (perks.config_by_perk && String(perk) in perks.config_by_perk) {
+      delete perks.config_by_perk[String(perk)];
+      changed = true;
+    }
+  }
+  return changed;
+};
+
+const patchUser = (user: UserWithPerks | null | undefined) => {
+  if (user?.id && user.perks) baseUser = clone(user);
+  if (settings.enableAppearanceBypass) grantPerks(user);
+};
+
+const syncPerks = (enabled = settings.enableAppearanceBypass) => {
+  const push = (user: UserWithPerks) => {
+    const copy = clone(user);
+    if (enabled) grantPerks(copy);
+    try {
+      if (gateway.userUpdate) phoenix.enqueue(gateway.userUpdate, copy);
+    } catch (err) {
+      phoenix.log.warn(`syncing perks: ${err}`);
+    }
+  };
+  if (baseUser) return push(baseUser);
+  // Loaded after READY: `GET /users/@me` omits `perks`, so start from Phoenix's cached user.
+  if (enabled) {
+    phoenix.discord
+      .me()
+      .then((user) => {
+        const cached = user as UserWithPerks | null;
+        if (cached?.id && cached.perks) push((baseUser ??= clone(cached)));
+      })
+      .catch(() => {});
+  }
+};
+
+// QuickJS has the TC39 Uint8Array base64 methods, which the ES2023 typings lack.
+const fromBase64 = (text: string): Uint8Array =>
+  (Uint8Array as unknown as { fromBase64(text: string): Uint8Array }).fromBase64(text);
+const toBase64 = (bytes: ArrayLike<number>): string =>
+  (Uint8Array.from(bytes) as unknown as { toBase64(): string }).toBase64();
+
+type ProtoField = { field: number; start: number; end: number; data?: Uint8Array };
+
+const readVarint = (bytes: Uint8Array, at: number): [number, number] => {
+  for (let value = 0, shift = 0; at < bytes.length; shift += 7) {
+    const byte = bytes[at++];
+    value += (byte & 0x7f) * 2 ** shift;
+    if (byte < 0x80) return [value, at];
+  }
+  throw new Error("truncated varint");
+};
+
+const writeVarint = (value: number) => {
+  const out: number[] = [];
+  for (; value > 0x7f; value = Math.floor(value / 0x80)) out.push((value % 0x80) | 0x80);
+  return [...out, value];
+};
+
+// Top-level fields, with `data` set on length-delimited ones.
+const parseProto = (bytes: Uint8Array): ProtoField[] => {
+  const fields: ProtoField[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    const start = at;
+    let tag, len;
+    [tag, at] = readVarint(bytes, at);
+    let data: Uint8Array | undefined;
+    const wire = tag % 8;
+    if (wire === 0) [, at] = readVarint(bytes, at);
+    else if (wire === 1 || wire === 5) at += wire === 1 ? 8 : 4;
+    else if (wire === 2) {
+      [len, at] = readVarint(bytes, at);
+      data = bytes.subarray(at, (at += len));
+    } else throw new Error(`unsupported wire type ${wire}`);
+    if (at > bytes.length) throw new Error("truncated field");
+    fields.push({ field: Math.floor(tag / 8), start, end: at, data });
+  }
+  return fields;
+};
+
+const lengthDelimited = (field: number, data: ArrayLike<number>) => [
+  ...writeVarint(field * 8 + 2),
+  ...writeVarint(data.length),
+  ...Array.from(data),
+];
+
+const appearanceOf = (proto: Uint8Array) =>
+  parseProto(proto).find((f) => f.field === APPEARANCE_FIELD && f.data);
+
+const rememberTheme = (settingsBase64: string, key: string) => {
+  const appearance = appearanceOf(fromBase64(settingsBase64))?.data;
+  if (!appearance) return;
+  const inner = parseProto(appearance);
+  const theme = inner.find((f) => f.field === CLIENT_THEME_FIELD && f.data);
+  if (theme?.data?.length) phoenix.storage.set(key, toBase64(theme.data));
+  // Picking a default theme sends an empty `client_theme_settings` or only field 1 (`theme`).
+  else if (theme || inner.some((f) => f.field === 1)) phoenix.storage.delete(key);
+};
+
+const restoreTheme = (settingsBase64: string, key: string) => {
+  const saved = phoenix.storage.get<string>(key);
+  if (!saved) return;
+  const proto = fromBase64(settingsBase64);
+  const appearance = appearanceOf(proto);
+  const data = appearance?.data ?? new Uint8Array();
+  const old = parseProto(data).find((f) => f.field === CLIENT_THEME_FIELD);
+  if (old?.data?.length) return;
+  const kept = old ? [...data.subarray(0, old.start), ...data.subarray(old.end)] : [...data];
+  const theme = lengthDelimited(CLIENT_THEME_FIELD, fromBase64(saved));
+  const patched = lengthDelimited(APPEARANCE_FIELD, [...kept, ...theme]);
+  return toBase64(
+    appearance
+      ? [...proto.subarray(0, appearance.start), ...patched, ...proto.subarray(appearance.end)]
+      : [...proto, ...patched],
+  );
+};
+
+const SETTINGS_PROTO = { pathPrefix: "/users/@me/settings-proto/1" };
+
+phoenix.discord.onRequest({ method: "PATCH", ...SETTINGS_PROTO }, (req) => {
+  if (!settings.enableAppearanceBypass) return;
+  try {
+    const body = req.json<{ settings?: string }>();
+    if (body?.settings) rememberTheme(body.settings, themeKey(currentUserId));
+  } catch (err) {
+    phoenix.log.warn(`reading the sent theme: ${err}`);
+  }
+});
+
+const restoreResponse = (res: Phoenix.InterceptedResponse) => {
+  if (!settings.enableAppearanceBypass || res.status < 200 || res.status >= 300) return;
+  try {
+    const body = res.json<{ settings?: string }>();
+    const restored = body?.settings && restoreTheme(body.settings, themeKey(currentUserId));
+    return restored ? { body: { ...body, settings: restored } } : undefined;
+  } catch (err) {
+    phoenix.log.warn(`restoring the theme: ${err}`);
+  }
+};
+phoenix.discord.onResponse({ method: "PATCH", ...SETTINGS_PROTO }, restoreResponse);
+phoenix.discord.onResponse({ method: "GET", ...SETTINGS_PROTO }, restoreResponse);
+
+if (gateway.ready) {
+  phoenix.hook(gateway.ready, {
+    before(ready) {
+      const payload = ready as Phoenix.Ready & { user?: UserWithPerks; user_settings_proto?: string };
+      patchUser(payload.user);
+      if (!settings.enableAppearanceBypass || !payload.user_settings_proto) return;
+      try {
+        // `applyUser` runs after this, so `currentUserId` can still be the previous account.
+        const restored = restoreTheme(payload.user_settings_proto, themeKey(payload.user?.id));
+        if (restored) payload.user_settings_proto = restored;
+      } catch (err) {
+        phoenix.log.warn(`restoring the theme at READY: ${err}`);
+      }
+    },
+    after: (ready) => applyUser(ready.user),
+  });
+}
+
+if (gateway.userUpdate) {
+  phoenix.hook(gateway.userUpdate, {
+    before: (user) => patchUser(user as UserWithPerks),
+    after: (user) => applyUser(user),
+  });
+}
+
+syncStream(settings.enableStreamQualityBypass);
+syncPerks();
+phoenix.onUnload(() => {
+  syncStream(false);
+  syncPerks(false);
+});
 
 // --- Incoming rendering: turn fake Nitro emojis, stickers, and GIFs into real ones ---
 

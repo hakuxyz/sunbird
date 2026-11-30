@@ -53,6 +53,7 @@ mod sidebar;
 mod spotify;
 mod staff;
 mod sticker;
+mod stream;
 mod toolbar;
 mod user_panel;
 mod views;
@@ -304,6 +305,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
+   feature("stream", || stream::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("gpui_font", || gpui_font::install(&image, &ix));

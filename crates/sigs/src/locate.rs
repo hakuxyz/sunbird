@@ -43,6 +43,8 @@ pub mod staff;
 #[cfg(desktop_locators)]
 pub mod sticker;
 #[cfg(desktop_locators)]
+pub mod stream;
+#[cfg(desktop_locators)]
 pub mod user_panel;
 #[cfg(desktop_locators)]
 pub mod video;
@@ -172,6 +174,24 @@ pub const LOCATORS: &[Locator] = &[
       name:     "sticker gates",
       families: DESKTOP,
       run:      |ix| sticker::locked_gates(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "stream quality",
+      families: DESKTOP,
+      run:      |ix| {
+         stream::stream_quality(ix).and_then(|found| {
+            let hd = match found.hd {
+               stream::HdGate::Check(at) => format!("check {}", hookable(ix, at)?),
+               stream::HdGate::Feature(at) => format!("feature {}", hookable(ix, at)?),
+            };
+            let perks = hookable(ix, found.perks)?;
+            Ok(format!(
+               "hd {hd}, perks={perks}, mid=+{:#x}, high=+{:#x}",
+               found.stream_mid, found.stream_high
+            ))
+         })
+      },
    },
    Locator {
       name:     "menu submenu",

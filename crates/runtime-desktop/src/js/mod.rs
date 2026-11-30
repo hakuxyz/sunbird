@@ -21,7 +21,6 @@ use rquickjs::{
 
 use crate::{
    accessories,
-   avatar_viewer,
    call_idle::{
       self,
       Timer,
@@ -106,8 +105,8 @@ pub struct Desktop<'js> {
    pub user_panels:      RefCell<Vec<(u64, String)>>,
    /// The presses of those panels' buttons.
    pub user_panel_buttons: RefCell<Vec<ui::UserPanelPress<'js>>>,
-   /// `phoenix.ui.unlockAvatarViewer` holds by id and plugin.
-   pub avatar_unlocks:   RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.unlockAvatarViewer` and `unlockStreamQuality` holds by id and plugin.
+   pub unlocks:          RefCell<Vec<(u64, String, ui::Unlock)>>,
    /// `phoenix.commands.register` commands by lowercase name.
    pub commands:         RefCell<HashMap<String, Registered<'js>>>,
 }
@@ -273,9 +272,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    ui::unload_user_panels(&registry, name);
    crate::views::remove(None, name);
 
-   let mut unlocks = registry.avatar_unlocks.borrow_mut();
-   unlocks.retain(|(_, plugin)| plugin != name);
-   avatar_viewer::unlock(!unlocks.is_empty());
+   let mut unlocks = registry.unlocks.borrow_mut();
+   unlocks.retain(|(_, plugin, _)| plugin != name);
+   for kind in ui::Unlock::ALL {
+      kind.apply(&unlocks);
+   }
 
    commands::unload(&registry, name);
    fonts::unload(name);

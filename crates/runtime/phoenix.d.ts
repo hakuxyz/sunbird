@@ -1636,6 +1636,9 @@ declare namespace Phoenix {
     /// avatars opened from then on. Desktop only, absent on runtimes from before it, and a no-op
     /// where the viewer could not be hooked.
     unlockAvatarViewer?(): Remover;
+    /// Unlocks Go Live's Nitro and boost tiers (HD, 1080p, 1440p, Source, 60 FPS) until the
+    /// returned function runs. A no-op on mobile and where the checks could not be hooked.
+    unlockStreamQuality?(): Remover;
     /// Collapses the channel sidebar to the server rail until the returned function runs, the
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.

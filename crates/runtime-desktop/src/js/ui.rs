@@ -103,6 +103,7 @@ use crate::{
       Tweak,
    },
    sticker,
+   stream,
    toolbar,
 };
 
@@ -2362,13 +2363,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       )?,
    )?;
 
-   let unlock_owner = plugin.to_owned();
-   ui.set(
-      "unlockAvatarViewer",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-         unlock_avatar_viewer(&ctx, &unlock_owner)
-      })?,
-   )?;
+   for (name, kind) in [
+      ("unlockAvatarViewer", Unlock::AvatarViewer),
+      ("unlockStreamQuality", Unlock::StreamQuality),
+   ] {
+      let owner = plugin.to_owned();
+      ui.set(
+         name,
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| unlock(&ctx, &owner, kind))?,
+      )?;
+   }
 
    let owner = plugin.to_owned();
    ui.set(
@@ -2844,28 +2848,51 @@ fn disable_call_idle<'js>(
    })
 }
 
-/// `phoenix.ui.unlockAvatarViewer`: avatars open with copy and save while any
-/// plugin holds it. Where the viewer was not hooked, the handle does nothing.
-fn unlock_avatar_viewer<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+/// What `phoenix.ui.unlockAvatarViewer` and `unlockStreamQuality` turn on while any plugin holds
+/// them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Unlock {
+   AvatarViewer,
+   StreamQuality,
+}
+
+impl Unlock {
+   pub const ALL: [Self; 2] = [Self::AvatarViewer, Self::StreamQuality];
+
+   /// Applies the unlock while `holds` has one of this kind.
+   pub fn apply(self, holds: &[(u64, String, Self)]) {
+      let on = holds.iter().any(|&(.., kind)| kind == self);
+      match self {
+         Self::AvatarViewer => avatar_viewer::unlock(on),
+         Self::StreamQuality => stream::unlock(on),
+      }
+   }
+}
+
+fn unlock<'js>(ctx: &Ctx<'js>, plugin: &str, kind: Unlock) -> rquickjs::Result<Function<'js>> {
    static NEXT_UNLOCK: AtomicU64 = AtomicU64::new(1);
 
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !avatar_viewer::ready() {
+   // A promise job can outlive its plugin, whose holds unload already dropped.
+   if granted(ctx, plugin).is_none() {
       return noop_handle(ctx);
    }
+   let ready = match kind {
+      Unlock::AvatarViewer => avatar_viewer::ready(),
+      Unlock::StreamQuality => stream::ready(),
+   };
+   let Some(registry) = ctx.userdata::<Desktop<'js>>().filter(|_| ready) else {
+      return noop_handle(ctx);
+   };
    let hold = NEXT_UNLOCK.fetch_add(1, Ordering::Relaxed);
-   let mut unlocks = registry.avatar_unlocks.borrow_mut();
-   unlocks.push((hold, plugin.to_owned()));
-   avatar_viewer::unlock(true);
+   let mut unlocks = registry.unlocks.borrow_mut();
+   unlocks.push((hold, plugin.to_owned(), kind));
+   kind.apply(&unlocks);
    Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut unlocks = registry.avatar_unlocks.borrow_mut();
-      unlocks.retain(|&(held, _)| held != hold);
-      avatar_viewer::unlock(!unlocks.is_empty());
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         let mut unlocks = registry.unlocks.borrow_mut();
+         unlocks.retain(|&(held, ..)| held != hold);
+         kind.apply(&unlocks);
+      }
    })
 }
 

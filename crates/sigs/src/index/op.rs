@@ -205,6 +205,13 @@ pub enum Op {
       size:   u8,
       value:  u64,
    },
+   /// `test [base + offset], imm`, `size` bytes, a bit or bool tested in place.
+   TestMem {
+      base:   Reg,
+      offset: isize,
+      size:   u8,
+      value:  u64,
+   },
    /// An atomic access of `[base + offset]`: a `lock` prefix, an exclusive or
    /// acquire load or store, or a CAS.
    Atomic {
@@ -465,7 +472,7 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                }
             })
          },
-         (_, Mnemonic::Cmp)
+         (_, Mnemonic::Cmp | Mnemonic::Test)
             if instruction.op0_kind() == OpKind::Memory
                && rip_target.is_none()
                && instruction.memory_index() == Register::None =>
@@ -480,12 +487,17 @@ fn x86(image: &Image<'_>, code: &[u8], ip: usize, limit: usize) -> Vec<Step> {
                   | OpKind::Immediate32to64
                   | OpKind::Immediate16,
                ) => {
-                  Op::CmpMem {
+                  let op = if instruction.mnemonic() == Mnemonic::Cmp {
+                     |base, offset, size, value| Op::CmpMem { base, offset, size, value }
+                  } else {
+                     |base, offset, size, value| Op::TestMem { base, offset, size, value }
+                  };
+                  op(
                      base,
-                     offset: instruction.memory_displacement64().cast_signed() as isize,
-                     size: size(mem_size),
-                     value: instruction.immediate(1),
-                  }
+                     instruction.memory_displacement64().cast_signed() as isize,
+                     size(mem_size),
+                     instruction.immediate(1),
+                  )
                },
                _ => Op::Other,
             }
