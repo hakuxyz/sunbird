@@ -27,10 +27,8 @@ const NAG: u64 = 7 * 86_400_000;
 /// The release channel the function dispatches on first, `+0x11` or `+0x12`
 /// on the newer struct.
 const CHANNEL: [isize; 2] = [0x11, 0x12];
-/// Its alpha value, the channel builds expire on.
-const ALPHA: u64 = 3;
-/// How far into the function the channel compare sits: x86 tests only 3, arm64
-/// walks 1, 2 and 3.
+/// How far into the function the channel compare sits: x86 tests alpha (3)
+/// or ranges over the channels, arm64 walks 1, 2 and 3.
 const OPENING: usize = 8;
 
 /// `build_expiry`'s state function and its own "not expiring" tail.
@@ -47,10 +45,11 @@ pub struct BuildExpiry {
 /// Finds [`BuildExpiry`] among what the functions panicking in
 /// `build_expiry.rs` call, two calls deep.
 ///
-/// The state function opens on the release channel against alpha, holds the
+/// The state function opens on a compare of the release channel, holds the
 /// 14- and 7-day constants, and ends one arm storing the zero tag through the
-/// return slot and returning: that arm is the tail the rewrite copies to its
-/// entry, read from the shipped code rather than assumed.
+/// return slot (or zeroing the return register) and returning: that arm is
+/// the tail the rewrite copies to its entry, read from the shipped code rather
+/// than assumed.
 pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
    let callees = |func: &Func<'_>| {
       func
@@ -75,7 +74,7 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
    crate::one("build expiry state", &found)
 }
 
-/// A one-byte load of the channel, then a compare against alpha.
+/// A one-byte load of the channel, then a compare on it.
 fn opens(head: &[Step]) -> bool {
    let Some(load) = head.iter().position(|step| {
       matches!(step.op, Op::Load { offset, size: 1, .. } if CHANNEL.contains(&offset))
@@ -84,7 +83,7 @@ fn opens(head: &[Step]) -> bool {
    };
    head[load..]
       .iter()
-      .any(|step| matches!(step.op, Op::Cmp { value: ALPHA, .. }))
+      .any(|step| matches!(step.op, Op::Cmp { .. }))
 }
 
 fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
@@ -127,7 +126,16 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
       }
    });
    let zero = ix.isa.zero();
-   tails.into_iter().find_map(|at| tail(&steps, at, slot, zero)).map(|(tail, len)| {
+   // Linux x86-64 0.1.0.2334 returns the state in registers: zeroing the
+   // return register and returning is the tail.
+   let in_register = || {
+      steps.windows(2).find_map(|pair| {
+         matches!((pair[0].op, pair[1].op), (Op::Imm { reg: 0, value: 0 }, Op::Ret))
+            .then(|| (pair[0].at, usize::from(pair[0].len) + usize::from(pair[1].len)))
+      })
+   };
+   let found = tails.into_iter().find_map(|at| tail(&steps, at, slot, zero)).or_else(in_register);
+   found.map(|(tail, len)| {
       BuildExpiry {
          state: func.start,
          tail,
