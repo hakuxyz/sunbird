@@ -71,6 +71,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | [`spoiler-mode`](plugins/spoiler-mode) | Adds a toggle to automatically spoiler everything you send |
 | [`text-replace`](plugins/text-replace) | Rewrites your outgoing messages by find and replace rules |
 | [`translate`](plugins/translate) | Translates messages from the message menu, or every message in selected channels, using Kagi or Google |
+| [`unsuppress-embeds`](plugins/unsuppress-embeds) | Suppresses or unsuppresses embeds on messages from the message menu |
 | [`view-raw`](plugins/view-raw) | Opens a message's raw text and JSON in a viewer |
 
 **People and servers**
