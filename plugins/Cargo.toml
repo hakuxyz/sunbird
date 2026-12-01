@@ -11,6 +11,7 @@ members  = [
   "fakenitro",
   "fix-embeds",
   "font-changer",
+  "friend-invites",
   "global-badges",
   "hide-composer-buttons",
   "keyword-notify",
